@@ -406,6 +406,40 @@ def transfer(
     """
     source_files = files_to_transfer(source, icloud=source_is_icloud)
     source_names = set(source_files)
+
+    # If destination already has exactly the same content, don't copy anything.
+    try:
+        dest_files = files_to_transfer(destination)
+        dest_relevant = {
+            rel: path for rel, path in dest_files.items()
+            if not _conflict_copy(rel, source_names)
+        }
+        if set(dest_relevant.keys()) == set(source_files.keys()):
+            same = True
+            for rel, src_path in source_files.items():
+                dst_path = dest_relevant[rel]
+                try:
+                    if dst_path.stat().st_size != src_path.stat().st_size:
+                        same = False
+                        break
+                    if hash_tree_one(dst_path) != hash_tree_one(src_path):
+                        same = False
+                        break
+                except OSError:
+                    same = False
+                    break
+            # also no extra conflict copies to clean up
+            if same and len(dest_files) == len(dest_relevant):
+                return [], None
+    except Exception:
+        # Fall back to normal transfer on any inspection error.
+        pass
+
+    # Never copy while iCloud is syncing/downloading (placeholders present).
+    from .inventory import is_icloud_syncing
+    if is_icloud_syncing(source) or is_icloud_syncing(destination):
+        raise SyncIOError("iCloud is syncing this save right now. Nothing was copied.")
+
     needed = sum(path.stat().st_size for path in source_files.values())
     if free_bytes(destination) < needed + minimum_free:
         raise SyncIOError(
@@ -417,7 +451,20 @@ def transfer(
         for relative in _directories(source):
             (destination / relative).mkdir(parents=True, exist_ok=True)
         for relative, path in sorted(source_files.items()):
-            copy_verified(path, destination / relative)
+            dst = destination / relative
+            # Skip copy when destination already has the exact same content.
+            if dst.exists() and dst.is_file():
+                try:
+                    same_size = dst.stat().st_size == path.stat().st_size
+                except OSError:
+                    same_size = False
+                if same_size:
+                    try:
+                        if hash_tree_one(dst) == hash_tree_one(path):
+                            continue
+                    except Exception:
+                        pass
+            copy_verified(path, dst)
             written.append(relative)
         for relative, path in files_to_transfer(destination).items():
             # Remove stale files and numbered conflict copies of synced files so
@@ -699,6 +746,25 @@ def execute_plan(
             icloud_save_id=plan.icloud_save_id,
             ryujinx_save_id=plan.ryujinx_save_id,
         )
+
+    # Identical content (and no conflict-copy cleanup needed): nothing to copy.
+    if not written and backup is None:
+        icloud_hashes = hash_tree(content_files(pair.icloud.path, icloud=True))
+        ryujinx_hashes = hash_tree(content_files(pair.ryujinx.path))
+        if icloud_hashes == ryujinx_hashes:
+            updated = Plan(
+                identity_key=plan.identity_key,
+                game_name=plan.game_name,
+                action="unchanged",
+                detail=plan.detail + " Files are already identical; nothing was copied.",
+                icloud_save_id=plan.icloud_save_id,
+                ryujinx_save_id=plan.ryujinx_save_id,
+                icloud_files=icloud_hashes,
+                ryujinx_files=ryujinx_hashes,
+            )
+            _record(state, updated, status="ok", direction=direction)
+            logger.log(f"{plan.game_name}: files already identical, nothing copied.")
+            return updated
 
     # Normalize 0/1 commit slots by most recent write time on both sides.
     if write:

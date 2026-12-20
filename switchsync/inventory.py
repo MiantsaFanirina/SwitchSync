@@ -37,6 +37,7 @@ MIN_SAVE_FILE_BYTES = 64
 FILE_ATTRIBUTE_OFFLINE = 0x1000
 FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000
 FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 UNAVAILABLE_ATTRIBUTES = (
     FILE_ATTRIBUTE_OFFLINE
     | FILE_ATTRIBUTE_RECALL_ON_OPEN
@@ -91,11 +92,53 @@ def _file_attributes(path: Path) -> int | None:
     return int(value)
 
 
+def _file_size_on_disk(path: Path) -> int | None:
+    try:
+        kernel32 = ctypes.windll.kernel32
+        GetCompressedFileSizeW = kernel32.GetCompressedFileSizeW
+        GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        GetCompressedFileSizeW.restype = wintypes.DWORD
+        high = wintypes.DWORD(0)
+        low = GetCompressedFileSizeW(str(path), ctypes.byref(high))
+        if low == 0xFFFFFFFF:
+            err = ctypes.get_last_error()
+            if err != 0:
+                return None
+        return (int(high.value) << 32) + int(low)
+    except Exception:
+        return None
+
+
 def is_cloud_placeholder(path: Path) -> bool:
     attributes = _file_attributes(path)
-    if attributes is None:
-        return False
-    return bool(attributes & UNAVAILABLE_ATTRIBUTES)
+    if attributes is not None and (attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)):
+        return True
+    if attributes is not None and (attributes & FILE_ATTRIBUTE_REPARSE_POINT):
+        try:
+            logical = path.stat().st_size
+        except OSError:
+            return True
+        ondisk = _file_size_on_disk(path)
+        if logical > 0 and (ondisk is None or ondisk < logical):
+            return True
+    return False
+
+
+def is_icloud_syncing(path: Path) -> bool:
+    """True when iCloud appears to be syncing/downloading (placeholders present)."""
+    try:
+        if path.is_dir():
+            for child in path.rglob("*"):
+                if not child.is_file():
+                    continue
+                if is_cloud_placeholder(child):
+                    return True
+            return False
+        if path.is_file():
+            return is_cloud_placeholder(path)
+    except OSError:
+        return True
+    return False
 
 
 def load_game_names(games_dir: Path) -> dict[str, str]:
