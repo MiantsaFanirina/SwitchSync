@@ -488,6 +488,76 @@ def seed_folder(
     return written
 
 
+def _dir_newest_mtime(path: Path) -> float:
+    newest = 0.0
+    for file in path.rglob("*"):
+        if not file.is_file():
+            continue
+        try:
+            newest = max(newest, file.stat().st_mtime)
+        except OSError:
+            continue
+    if newest == 0.0:
+        try:
+            newest = path.stat().st_mtime
+        except OSError:
+            newest = 0.0
+    return newest
+
+
+def _dir_fileset(path: Path) -> set[str]:
+    return {p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()}
+
+
+def normalize_commit_slots(save_dir: Path, logger: Logger | None = None) -> list[str]:
+    """If a save has commit folders like 0/1, make the older one a copy of the
+    most recent one (write time). Only when both slots look like the same save
+    structure (same file set) to avoid touching unrelated per-slot folders.
+    """
+    try:
+        children = [p for p in save_dir.iterdir() if p.is_dir() and p.name in {"0", "1"}]
+    except OSError:
+        return []
+    if len(children) < 2:
+        return []
+    sets = [_dir_fileset(c) for c in children]
+    if not sets[0] or sets[0] != sets[1]:
+        return []
+    scored = [(_dir_newest_mtime(child), child.name, child) for child in children]
+    scored_sorted = sorted(scored, key=lambda x: (x[0], -int(x[1]) if x[1].isdigit() else 0), reverse=True)
+    best_mt, best_name, best_dir = scored_sorted[0]
+    actions: list[str] = []
+    for mt, name, child in scored_sorted[1:]:
+        if abs(mt - best_mt) < 1.0:
+            continue
+        try:
+            import shutil
+            for src in best_dir.rglob("*"):
+                rel = src.relative_to(best_dir)
+                dst = child / rel
+                if src.is_dir():
+                    dst.mkdir(parents=True, exist_ok=True)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            best_rel = {p.relative_to(best_dir).as_posix() for p in best_dir.rglob("*") if p.is_file()}
+            for dst in list(child.rglob("*")):
+                if dst.is_file():
+                    rel = dst.relative_to(child).as_posix()
+                    if rel not in best_rel:
+                        try:
+                            dst.unlink()
+                        except OSError:
+                            pass
+            msg = f"normalized slot {name} <- {best_name} (most recent write time)"
+            actions.append(msg)
+            if logger:
+                logger.log(f"{save_dir.name}: {msg}")
+        except OSError:
+            continue
+    return actions
+
+
 def execute_plan(
     pair: PairedSave,
     plan: Plan,
@@ -629,6 +699,11 @@ def execute_plan(
             icloud_save_id=plan.icloud_save_id,
             ryujinx_save_id=plan.ryujinx_save_id,
         )
+
+    # Normalize 0/1 commit slots by most recent write time on both sides.
+    if write:
+        normalize_commit_slots(source, logger)
+        normalize_commit_slots(destination, logger)
 
     icloud_hashes = hash_tree(content_files(pair.icloud.path, icloud=True))
     ryujinx_hashes = hash_tree(content_files(pair.ryujinx.path))
